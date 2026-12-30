@@ -228,10 +228,31 @@ var Data = (function () {
     ['crunchyroll', 'crunchyroll', /crunchyroll/, /crunchyroll/i, 'Crunchyroll']
   ];
 
+  var INDIA = REGION === 'IN';
+  var LANGUAGES = 'hi ta te ml kn bn mr pa gu or as ur ne si sa ks sd'.split(' ');
+  var languageNames = {
+    hi: 'Hindi', ta: 'Tamil', te: 'Telugu', ml: 'Malayalam', kn: 'Kannada', bn: 'Bengali', mr: 'Marathi',
+    pa: 'Punjabi', gu: 'Gujarati', or: 'Odia', as: 'Assamese', ur: 'Urdu', ne: 'Nepali', si: 'Sinhala',
+    sa: 'Sanskrit', ks: 'Kashmiri', sd: 'Sindhi', en: 'English', ko: 'Korean', ja: 'Japanese', zh: 'Chinese',
+    fr: 'French', es: 'Spanish', de: 'German', it: 'Italian', ar: 'Arabic'
+  };
+
+  function appKey(label) {
+    var key = (label || '').toLowerCase().split(/[:|]| - /)[0].replace(/[^a-z0-9]/g, '');
+    if (/hotstar$/.test(key)) return 'hotstar';
+    return key === 'amazonmxplayer' ? 'mxplayer' : key;
+  }
+
   var installed = [];   // the TV's apps, from TV.apps()
 
   /** The installed app for a service key, or null. */
   function appFor(key) {
+    if (INDIA && key && key.indexOf('in:') === 0) {
+      for (var j = 0; j < installed.length; j++) {
+        if (appKey(installed[j].title) === key.slice(3)) return installed[j];
+      }
+      return null;
+    }
     for (var s = 0; s < SERVICES.length; s++) {
       if (SERVICES[s][1] !== key) continue;
       for (var i = 0; i < installed.length; i++) {
@@ -243,10 +264,15 @@ var Data = (function () {
 
   function service(providerName) {
     var n = (providerName || '').toLowerCase();
+    if (INDIA) {
+      if (/amazon channel|apple tv channel/.test(n)) return null;
+      if (/hotstar/.test(n)) n = 'hotstar';
+    }
     for (var i = 0; i < SERVICES.length; i++) {
       var s = SERVICES[i];
       if (s[0] === 'max' ? /\bmax\b/.test(n) : n.indexOf(s[0]) >= 0) return s;
     }
+    if (INDIA && appKey(n)) return [n, 'in:' + appKey(n), null, null, providerName];
     return null;
   }
 
@@ -270,6 +296,7 @@ var Data = (function () {
   function sourceStamp() {
     var s = KEY.length + ':' + KEY.slice(-6) + ':' + REGION + (CONFIG.hideAnimation ? ':no-animation' : '');
     for (var i = 0; i < SERVICES.length; i++) s += appFor(SERVICES[i][1]) ? '1' : '0';
+    if (INDIA) s += ':' + installed.map(function (app) { return app.id + '/' + app.title; }).sort().join('|');
     return s;
   }
 
@@ -354,12 +381,18 @@ var Data = (function () {
         parts.push(plural('plural|one:{n} season|other:{n} seasons', o.number_of_seasons));
       }
       var wp = o['watch/providers'], here = wp && wp.results && wp.results[REGION], flat = here && here.flatrate;
+      var indianMovie = INDIA && p.kind === 'movie';
+      if (indianMovie && here) flat = (flat || []).concat(here.free || [], here.ads || []);
       p.app = null;
       for (var i = 0; flat && i < flat.length && !p.app; i++) {
         var s = service(flat[i].provider_name);
         if (s && appFor(s[1])) { p.app = s[1]; p.service = s[4]; }
       }
-      if (p.service && p.app) parts.push(p.service);
+      if (indianMovie) {
+        if (p.app) parts.unshift(p.service);
+        var code = o.original_language;
+        if (code) parts.unshift(languageNames[code] || code.toUpperCase());
+      } else if (p.service && p.app) parts.push(p.service);
       p.meta = parts.join(' · ');
       title(p, o, function () {
         p.detailed = true;
@@ -415,6 +448,31 @@ var Data = (function () {
     })();
   }
 
+  // One title per rotating language or provider, plus the unrestricted recent releases below.
+  function indiaMovies(out, common, ids, done) {
+    var slot = Math.floor(Date.now() / 21600000), queries = [], seen = {};
+    var base = '/discover/movie?primary_release_date.lte=' + day(0) + common;
+    ids.sort(function (a, b) { return a - b; });
+    for (var i = 0; i < 6; i++) {
+      queries.push(base + '&with_original_language=' + LANGUAGES[(slot * 6 + i) % LANGUAGES.length]);
+      if (i < Math.min(4, ids.length)) {
+        var id = ids[(slot * 4 + i) % ids.length];
+        queries.push(base.replace(/with_watch_providers=[^&]+/, 'with_watch_providers=' + id));
+      }
+    }
+    each(queries, function (path, next) {
+      tmdb(path, function (err, res) {
+        for (var j = 0; !err && res.results && j < res.results.length; j++) {
+          var movie = res.results[j], before = out.length;
+          if (seen[movie.id]) continue;
+          addPick(out, movie, 'movie');
+          if (out.length > before) { seen[movie.id] = true; break; }
+        }
+        next();
+      });
+    }, done);
+  }
+
   function fetchList(done) {
     tmdb('/watch/providers/movie?language=' + lang() + '&watch_region=' + REGION, function (err, res) {
       if (err) { done(err); return; }
@@ -427,8 +485,10 @@ var Data = (function () {
       var common = '&language=' + lang() + '&watch_region=' + REGION + '&with_watch_monetization_types=flatrate&include_adult=false'
           + '&sort_by=popularity.desc&with_watch_providers=' + encodeURIComponent(ids.join('|'))
           + (CONFIG.hideAnimation ? '&without_genres=' + ANIMATION : '');
+      var movieFilters = INDIA ? common.replace('=flatrate', '=flatrate%7Cfree%7Cads') : common;
       var hot = {movie: [], tv: []}, fresh = {movie: [], tv: []};
       each(['movie', 'tv'], function (kind, next) {
+        if (INDIA && kind === 'movie') { indiaMovies(hot.movie, movieFilters, ids, next); return; }
         tmdb('/trending/' + kind + '/week?language=' + lang(), function (e, r) {
           var candidates = [];
           for (var j = 0; !e && j < r.results.length && j < 16; j++) addPick(candidates, r.results[j], kind);
@@ -438,13 +498,17 @@ var Data = (function () {
           }, next);
         });
       }, function () {
-        tmdb('/discover/movie?vote_count.gte=30&primary_release_date.gte=' + day(-365) + '&primary_release_date.lte=' + day(0) + common, function (e1, r1) {
+        tmdb('/discover/movie?vote_count.gte=30&primary_release_date.gte=' + day(-365) + '&primary_release_date.lte=' + day(0) + movieFilters, function (e1, r1) {
           for (var j = 0; !e1 && j < r1.results.length; j++) addPick(fresh.movie, r1.results[j], 'movie');
           tmdb('/discover/tv?vote_count.gte=20&air_date.gte=' + day(-90) + '&air_date.lte=' + day(0) + common, function (e2, r2) {
             for (var k = 0; !e2 && k < r2.results.length; k++) addPick(fresh.tv, r2.results[k], 'tv');
             var list = [], seen = {};
+            if (INDIA) {
+              hot.movie = hot.movie.concat(fresh.movie);
+              hot.tv = hot.tv.concat(fresh.tv);
+            }
             alternate(list, seen, hot.movie, hot.tv, 24);
-            alternate(list, seen, fresh.movie, fresh.tv, 24);
+            if (!INDIA) alternate(list, seen, fresh.movie, fresh.tv, 24);
             if (!list.length) { done(new Error('TMDB returned no recommendations')); return; }
             picks = list;
             done(null);
