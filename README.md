@@ -107,7 +107,7 @@ The first values come from `config.properties`, created by the first build (Goog
 | Key | What it does | Default |
 |---|---|---|
 | `tmdb_key` | Your free TMDB key, for the picks | empty |
-| `tmdb_region` | Your country (two letters): which titles are on which app | `US` |
+| `tmdb_region` | Your country (two letters): which titles are on which app | `IN` |
 | `watchmode_key` | Optional, free [Watchmode](https://api.watchmode.com/) key: a pick opens the title's page in its app | empty |
 | `latitude`, `longitude` | Your city, for the weather and the sunset | New York |
 | `city` | The name on the weather card | `Weather` |
@@ -121,6 +121,15 @@ The first values come from `config.properties`, created by the first build (Goog
 | `hide_apps` | Apps to leave out of the shelf, All Apps and the picks, by id or name (part of it), comma separated; for apps the TV ships that can't be uninstalled, like Samsung's built-in Netflix. LG and Samsung only | empty |
 
 Changed something? Run `./build.sh` and install again. Keep `freemytv.keystore`: updates are signed with it.
+
+### Movie picks in India
+
+Set `tmdb_region=IN` in `config.properties`, add your own TMDB key and rebuild. New configurations already use India.
+On Android TV, LG and Samsung, the Movies tab mixes recent releases in any language with rotating searches by original language and streaming service.
+Each refresh samples six of 17 languages and up to four providers, alongside a search across all matched providers. The TV shows three picks per hour.
+
+Cards show the original language and one installed app that offers the film in India. Subscription, free and ad-supported streams qualify. Rentals, purchases and separate channel subscriptions are excluded. The TV cannot check your membership or dubbed audio tracks.
+Coverage depends on TMDB listings and the app names reported by the TV. For example, SonyLIV, ZEE5, aha and Hoichoi can match by name even when the TV uses a different app ID.
 
 ### The TMDB key
 

@@ -54,6 +54,8 @@ final class Recs {
 
     interface Listener { void onRecs(); }
 
+    // Accessed only by the single recommendation worker, including after restoring cached picks.
+    private Map<String, String> localApps;
     private static final String API = "https://api.themoviedb.org/3";
     /** The backdrops: on a 720p UI, TMDB's 1280-wide copy shows the same and is lighter to download and decode. */
     private static final String IMAGES = "https://image.tmdb.org/t/p/" + (Backdrop.W <= 1280 ? "w1280" : "original");
@@ -61,7 +63,7 @@ final class Recs {
     private static final int ANIMATION = 16;
     private static final long LIST_EVERY = 6 * 3600_000L;
     /** Bump when what is saved for each title changes (the saved list is discarded and fetched again). */
-    private static final int CACHE_VERSION = 3;
+    private static final int CACHE_VERSION = 4;
     private static final int MANHA = 0, TARDE = 1, NOITE = 2;
     /** Service name on TMDB (part of the name, lowercase) → TV app (HomeApps key, package). */
     private static final String[][] SERVICES = {
@@ -99,6 +101,7 @@ final class Recs {
     }
     /** Country for "what streams where" (config.properties "tmdb_region", e.g. US, GB, BR). */
     static final String REGION = Config.TMDB_REGION.trim().toUpperCase(Locale.ROOT);
+    private static final boolean INDIA = REGION.equals("IN");
     /** The errors the settings say in words: TMDB lists none of the TV's apps in REGION, or the TV has none we know. */
     static final String NO_APPS = "none of the TV's streaming services are on TMDB";
     static final String NO_KNOWN_APPS = "none of the TV's streaming apps can give picks";
@@ -217,7 +220,7 @@ final class Recs {
 
     /** Name of the service the pick is on ("Netflix"), or empty. */
     static String serviceName(Pick p) {
-        return p == null || p.app == null ? "" : SERVICE_NAME.get(p.app);
+        return p == null || p.app == null ? "" : SERVICE_NAME.getOrDefault(p.app, p.app);
     }
 
     /** The pick's ready backdrop (or null: builds it in the background and notifies when it's ready). */
@@ -467,25 +470,31 @@ final class Recs {
         // None of the services we know is on the TV (or hide_services hides them all): no region would change that.
         boolean any = false;
         for (String[] s : SERVICES) any |= installed(s[2]);
-        if (!any) throw new IOException(NO_KNOWN_APPS);
+        if (INDIA) localApps = localApps();
+        if (!any && !INDIA) throw new IOException(NO_KNOWN_APPS);
         // The services the TV has, by their TMDB ids in your region.
-        Map<Integer, String[]> services = new HashMap<>();
+        Set<Integer> services = new java.util.TreeSet<>();
         JSONArray providers = get("/watch/providers/movie?language=" + lang() + "&watch_region=" + REGION).getJSONArray("results");
         for (int i = 0; i < providers.length(); i++) {
             JSONObject o = providers.getJSONObject(i);
             String[] s = service(o.optString("provider_name"));
-            if (s != null && installed(s[2])) services.put(o.getInt("provider_id"), s);
+            if (s != null && installed(s[2])) services.add(o.getInt("provider_id"));
         }
         if (services.isEmpty()) throw new IOException(NO_APPS);
         StringBuilder ids = new StringBuilder();
-        for (int id : services.keySet()) ids.append(ids.length() == 0 ? "" : "|").append(id);
+        for (int id : services) ids.append(ids.length() == 0 ? "" : "|").append(id);
         String common = "&language=" + lang() + "&watch_region=" + REGION + "&with_watch_monetization_types=flatrate&include_adult=false"
                 + "&sort_by=popularity.desc&with_watch_providers=" + URLEncoder.encode(ids.toString(), "UTF-8")
                 + (Config.HIDE_ANIMATION ? "&without_genres=" + ANIMATION : "");
+        String movieFilters = INDIA ? common.replace("=flatrate", "=flatrate%7Cfree%7Cads") : common;
         // 1. Trending this week (TMDB goes by what people are watching and searching for right now), only what is
         //    on one of the TV's services: the details say where (and are then ready).
         List<Pick> hotMovies = new ArrayList<>(), hotShows = new ArrayList<>();
         for (String kind : new String[] {"movie", "tv"}) {
+            if (INDIA && kind.equals("movie")) {
+                indiaMovies(hotMovies, movieFilters, services);
+                continue;
+            }
             JSONArray hot = get("/trending/" + kind + "/week?language=" + lang()).getJSONArray("results");
             List<Pick> candidates = new ArrayList<>();
             for (int i = 0; i < hot.length() && i < 20; i++) add(candidates, hot.getJSONObject(i), kind);
@@ -501,7 +510,7 @@ final class Recs {
         // 2. Recent releases on the TV's services: movies from the past year and shows with a new episode in the
         //    past 3 months.
         JSONArray movies = get("/discover/movie?vote_count.gte=30&primary_release_date.gte=" + day(-365)
-                + "&primary_release_date.lte=" + day(0) + common).getJSONArray("results");
+                + "&primary_release_date.lte=" + day(0) + movieFilters).getJSONArray("results");
         JSONArray shows = get("/discover/tv?vote_count.gte=20&air_date.gte=" + day(-90) + "&air_date.lte=" + day(0)
                 + common).getJSONArray("results");
         List<Pick> newMovies = new ArrayList<>(), newShows = new ArrayList<>();
@@ -510,13 +519,52 @@ final class Recs {
         // Trending first, then the new releases; movies and shows alternating, without repeats, up to 24.
         List<Pick> list = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
+        if (INDIA) {
+            hotMovies.addAll(newMovies);
+            hotShows.addAll(newShows);
+        }
         alternate(list, seen, hotMovies, hotShows, 24);
-        alternate(list, seen, newMovies, newShows, 24);
+        if (!INDIA) alternate(list, seen, newMovies, newShows, 24);
         if (list.isEmpty()) throw new IOException("TMDB returned no recommendations");
         picks = list;
         period = p;
         listAt = System.currentTimeMillis();
         listLanguage = Ui.language;
+    }
+
+    // Sample a rotating slice of regional catalogues. Keep the unrestricted discovery feed too.
+    private void indiaMovies(List<Pick> out, String common, Set<Integer> services) {
+        String[] languages = "hi ta te ml kn bn mr pa gu or as ur ne si sa ks sd".split(" ");
+        long slot = System.currentTimeMillis() / LIST_EVERY;
+        List<String> queries = new ArrayList<>();
+        String base = "/discover/movie?primary_release_date.lte=" + day(0) + common;
+        List<Integer> ids = new ArrayList<>(services);
+        for (int i = 0; i < 6; i++) {
+            queries.add(base + "&with_original_language=" + languages[(int) ((slot * 6 + i) % languages.length)]);
+            if (i < Math.min(4, ids.size())) {
+                int id = ids.get((int) ((slot * 4 + i) % ids.size()));
+                queries.add(base.replaceFirst("with_watch_providers=[^&]+", "with_watch_providers=" + id));
+            }
+        }
+        Set<Integer> seen = new HashSet<>();
+        for (String query : queries) {
+            JSONArray results;
+            try {
+                results = get(query).getJSONArray("results");
+            } catch (IOException | org.json.JSONException ignored) {
+                continue; // One unavailable catalogue should not suppress the others.
+            }
+            for (int i = 0; i < results.length(); i++) {
+                JSONObject movie = results.optJSONObject(i);
+                if (movie == null || seen.contains(movie.optInt("id"))) continue;
+                int before = out.size();
+                add(out, movie, "movie");
+                if (out.size() > before) {
+                    seen.add(movie.optInt("id"));
+                    break;
+                }
+            }
+        }
     }
 
     /** Language of titles and genres (TMDB's "fr-FR", "zh-CN"…); the services come from the region. */
@@ -585,7 +633,22 @@ final class Recs {
         }
         JSONObject wp = o.optJSONObject("watch/providers");
         JSONObject br = wp == null ? null : wp.optJSONObject("results") == null ? null : wp.optJSONObject("results").optJSONObject(REGION);
-        JSONArray flat = br == null ? null : br.optJSONArray("flatrate");
+        boolean indianMovie = INDIA && p.kind.equals("movie");
+        String language = o.optString("original_language");
+        if (br != null) for (String type : indianMovie ? new String[]{"flatrate", "free", "ads"} : new String[]{"flatrate"}) {
+            matchProvider(p, br.optJSONArray(type));
+            if (p.app != null) break;
+        }
+        if (p.app != null) {
+            if (indianMovie) parts.add(0, serviceName(p));
+            else parts.add(serviceName(p));
+        }
+        if (indianMovie && !language.isEmpty()) parts.add(0, new Locale(language).getDisplayLanguage(Ui.locale()));
+        p.meta = String.join(" · ", parts);
+        p.detailed = true;
+    }
+
+    private void matchProvider(Pick p, JSONArray flat) throws Exception {
         for (int i = 0; flat != null && i < flat.length() && p.app == null; i++) {
             String[] s = service(flat.getJSONObject(i).optString("provider_name"));
             if (s != null && installed(s[2])) {
@@ -593,9 +656,6 @@ final class Recs {
                 p.pkg = s[2];
             }
         }
-        if (p.app != null) parts.add(SERVICE_NAME.get(p.app));
-        p.meta = String.join(" · ", parts);
-        p.detailed = true;
     }
 
     /**
@@ -653,14 +713,39 @@ final class Recs {
         return best;
     }
 
+    private static String appKey(String label) {
+        String key = label.toLowerCase(Locale.ROOT).split("[:|]| - ", 2)[0].replaceAll("[^a-z0-9]", "");
+        if (key.endsWith("hotstar")) return "hotstar";
+        if (key.equals("amazonmxplayer")) return "mxplayer";
+        return key;
+    }
+
+    private Map<String, String> localApps() {
+        Map<String, String> apps = new HashMap<>();
+        for (String[] app : HomeApps.launchable(context)) {
+            String key = appKey(app[1]);
+            if (!key.isEmpty() && !HIDDEN.contains(key)) apps.put(key, app[0]);
+        }
+        return apps;
+    }
+
     /** The SERVICES row for a TMDB name: the installed one first, when a service has more than one package. */
     private String[] service(String name) {
         String n = name.toLowerCase(Locale.ROOT);
+        if (INDIA) {
+            if (n.contains("amazon channel") || n.contains("apple tv channel")) return null;
+            if (n.contains("hotstar")) n = "hotstar";
+        }
         String[] first = null;
         for (String[] s : SERVICES) {
             if (!(s[0].equals("max") ? n.matches(".*\\bmax\\b.*") : n.contains(s[0]))) continue;
             if (installed(s[2])) return s;
             if (first == null) first = s;
+        }
+        if (INDIA && (first == null || !HIDDEN.contains(first[1]))) {
+            if (localApps == null) localApps = localApps();
+            String pkg = localApps.get(appKey(name));
+            if (pkg != null) return new String[]{n, first == null ? name : first[1], pkg};
         }
         return first;
     }
@@ -683,6 +768,7 @@ final class Recs {
     private long sourceStamp() {
         long stamp = (Config.TMDB_KEY.hashCode() * 31L + REGION.hashCode()) * 31L + (Config.HIDE_ANIMATION ? 1 : 0);
         for (String[] service : SERVICES) stamp = stamp * 31L + (installed(service[2]) ? service[2].hashCode() : 0);
+        if (INDIA) stamp = stamp * 31L + Config.HIDE_SERVICES.hashCode();
         return stamp;
     }
 
